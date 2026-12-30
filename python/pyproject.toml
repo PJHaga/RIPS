@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "rips_python"
+version = "0.1.0"
+description = "RIPS Python backend — activation- and importance-aware model compression"
+requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "transformers",
+    "safetensors",
+    "datasets",
+    "numpy",
+    "scipy",
+    "tqdm",
+    "pyyaml",
+    "gguf",
+]
+
+[project.optional-dependencies]
+cuda = [
+    "torch --index-url https://download.pytorch.org/whl/cu126",
+]
+unsloth = [
+    "unsloth",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["rips_python*"]

@@ -1,0 +1,30 @@
+# RIPS — Rust-based Inference model Preparation System
+# Python backend dependencies
+
+# Core ML framework (CUDA-enabled recommended)
+# For CUDA support, install with:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu126
+torch
+transformers
+safetensors
+datasets
+
+# Numerical computing
+numpy
+scipy
+
+# Utilities
+tqdm
+pyyaml
+
+# GGUF format support (llama.cpp bindings)
+gguf
+
+# Optional: unsloth for accelerated fine-tuning/distillation
+# pip install unsloth
+# unsloth
+
+# Development / testing
+# pytest
+# black
+# ruff
