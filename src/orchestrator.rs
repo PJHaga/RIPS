@@ -66,6 +66,14 @@ enum Commands {
         /// Use unsloth for fine-tuning/distillation if available
         #[arg(long = "unsloth", default_value = "true")]
         unsloth: bool,
+
+        /// Stream tensors from the mmap'd model file instead of loading all at once
+        #[arg(long = "stream", default_value = "false")]
+        stream: bool,
+
+        /// Device to offload resident tensors to after each stage (cpu|cuda)
+        #[arg(long = "offload-device", default_value = "cpu")]
+        offload_device: String,
     },
 
     /// Run activation/importance analysis on a model.
@@ -165,6 +173,14 @@ enum Commands {
         /// Use unsloth if available
         #[arg(long = "unsloth", default_value = "true")]
         unsloth: bool,
+
+        /// Stream tensors from the mmap'd model file instead of loading all at once
+        #[arg(long = "stream", default_value = "false")]
+        stream: bool,
+
+        /// Device to offload resident tensors to after each stage (cpu|cuda)
+        #[arg(long = "offload-device", default_value = "cpu")]
+        offload_device: String,
     },
 }
 
@@ -198,6 +214,8 @@ fn main_cli() -> Result<()> {
             resume,
             error_budget,
             unsloth,
+            stream,
+            offload_device,
         } => {
             cmd.arg("compress");
             cmd.arg(input).arg(output);
@@ -207,6 +225,8 @@ fn main_cli() -> Result<()> {
             if let Some(r) = resume { cmd.arg("--resume").arg(r); }
             cmd.arg("--error-budget").arg(error_budget.to_string());
             cmd.arg("--unsloth").arg(unsloth.to_string());
+            cmd.arg("--stream").arg(stream.to_string());
+            cmd.arg("--offload-device").arg(&offload_device);
         }
         Commands::Analyze { input, dataset } => {
             cmd.arg("analyze");
@@ -252,6 +272,8 @@ fn main_cli() -> Result<()> {
             teacher,
             resume_from,
             unsloth,
+            stream,
+            offload_device,
         } => {
             cmd.arg("pipeline");
             cmd.arg(input).arg(output);
@@ -260,6 +282,8 @@ fn main_cli() -> Result<()> {
             if let Some(t) = teacher { cmd.arg("--teacher").arg(t); }
             if let Some(r) = resume_from { cmd.arg("--resume-from").arg(r); }
             cmd.arg("--unsloth").arg(unsloth.to_string());
+            cmd.arg("--stream").arg(stream.to_string());
+            cmd.arg("--offload-device").arg(&offload_device);
         }
     }
 

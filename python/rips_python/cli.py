@@ -35,8 +35,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dataset", type=str, default=None, help="Runtime dataset (HF id or local .csv/.json)")
     p.add_argument("--teacher", type=str, default=None, help="Teacher model id for distillation")
     p.add_argument("--resume", type=Path, default=None, help="Resume from checkpoint dir")
-    p.add_argument("--error-budget", type=float, default=0.05, help="Max reconstruction error per stage")
+    p.add_argument("--error-budget", type=float, default=0.05, help="Max reconstruction error per stage (0.0 = disabled)")
     p.add_argument("--unsloth", type=str, default="true", help="Use unsloth if available")
+    p.add_argument("--stream", type=str, default="false", help="Stream tensors from the mmap'd model file instead of loading all at once")
+    p.add_argument("--offload-device", type=str, default="cpu", help="Device to offload resident tensors to after each stage (cpu|cuda)")
 
     # analyze
     p = sub.add_parser("analyze", help="Run activation/importance analysis")
@@ -73,6 +75,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--teacher", type=str, default=None, help="Teacher model for distillation")
     p.add_argument("--resume-from", type=str, default=None, help="Resume from a specific stage")
     p.add_argument("--unsloth", type=str, default="true", help="Use unsloth if available")
+    p.add_argument("--stream", type=str, default="false", help="Stream tensors from the mmap'd model file instead of loading all at once")
+    p.add_argument("--offload-device", type=str, default="cpu", help="Device to offload resident tensors to after each stage (cpu|cuda)")
 
     return parser
 
@@ -105,6 +109,8 @@ def main(argv: list[str] | None = None) -> int:
                 resume=Path(resume_path) if resume_path else None,
                 error_budget=args.error_budget,
                 use_unsloth=_parse_bool(args.unsloth),
+                streaming=_parse_bool(args.stream),
+                offload_device=args.offload_device,
             )
         elif args.command == "analyze":
             results = [analyze_model(input_path, dataset=args.dataset)]
@@ -123,6 +129,8 @@ def main(argv: list[str] | None = None) -> int:
                 teacher=args.teacher,
                 resume_from=args.resume_from,
                 use_unsloth=_parse_bool(args.unsloth),
+                streaming=_parse_bool(args.stream),
+                offload_device=args.offload_device,
             )
         else:  # pragma: no cover - argparse enforces required subcommand
             parser.print_help()

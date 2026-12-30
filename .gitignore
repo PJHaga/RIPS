@@ -1,0 +1,46 @@
+# =============================================================================
+# RIPS — .gitignore
+# =============================================================================
+
+# --- Rust build artifacts ----------------------------------------------------
+target/
+**/Cargo.lock
+*.rs.bak
+
+# --- Python ----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.python-version
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.venv/
+venv/
+.env
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# --- RIPS pipeline checkpoints (regenerated on every run) -------------------
+rips_checkpoints/
+python/rips_checkpoints/
+*.tmp
+.tmp*
+
+# --- Model / tensor artifacts (large, regenerable) --------------------------
+# Uncomment the next lines if you do NOT want to track model files:
+# *.safetensors
+# *.gguf
+# *.bin
+
+# --- OS / editor junk --------------------------------------------------------
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

@@ -44,13 +44,17 @@ def allocate_mixed_precision(
 
 def _cast_tensor(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     if dtype == torch.int8:
-        # Simulate int8 quantization: scale to [-127, 127]
+        # Simulate int8 quantization: quantize to [-127, 127] then dequantize,
+        # so the stored tensor holds realistic float weights (matching
+        # quantization.py) rather than raw int8 codes. Storing raw codes made
+        # reconstruction error vs. the true weights huge (~30x) and broke the
+        # pipeline's error-budget decisions.
         t = tensor.float()
         scale = t.abs().max() / 127.0
         if scale <= 0:
-            return tensor.to(torch.int8)
+            return tensor.clone()
         q = (t / scale).round().clamp(-127, 127).to(torch.int8)
-        return q
+        return (q.float() * scale).to(dtype=tensor.dtype)
     return tensor.to(dtype)
 
 

@@ -129,8 +129,10 @@ rips.bat compress <input> <output> [options]
 | `--dataset` | Runtime dataset (Hugging Face id or local .csv/.json) |
 | `--teacher` | Teacher model id for distillation |
 | `--resume` | Resume from checkpoint directory |
-| `--error-budget` | Max reconstruction error per stage (default: 0.05) |
+| `--error-budget` | Max reconstruction error per stage (default: 0.05; set `0` to disable error checking and run every stage) |
 | `--unsloth` | Use unsloth for fine-tuning if available (default: true) |
+| `--stream` | Stream tensors from the mmap'd model file instead of loading all at once (SSD streaming; default: false) |
+| `--offload-device` | Device to offload resident tensors to after each stage when streaming (cpu|cuda; default: cpu) |
 
 Example:
 
@@ -226,7 +228,7 @@ The pipeline runs stages in order. Each stage follows the **analyze → compress
 8. **Distill** — Teacher-student KL divergence distillation.
 9. **Export** — Save the final model to GGUF and/or Safetensors.
 
-Each stage computes a **reconstruction error** against the previous checkpoint. If the error exceeds the `--error-budget`, the stage is skipped with a warning.
+Each stage computes a **reconstruction error** against the previous checkpoint. If the error exceeds the `--error-budget`, the stage is skipped with a warning. Set `--error-budget 0` to disable error checking entirely so every stage runs.
 
 ---
 
@@ -593,6 +595,18 @@ rips.bat pipeline large_model.safetensors final.safetensors \
 rips.bat export model.safetensors model_converted --format both
 ```
 
+### SSD streaming & RAM offloading
+
+For models larger than GPU VRAM, enable streaming so tensors are faulted in from the memory-mapped model file on demand instead of being loaded up front:
+
+```bash
+rips.bat compress large_model.gguf compressed.safetensors \
+  --stages analyze,svd,prune,precision,quantize,factor,export \
+  --error-budget 0.05 --stream --offload-device cpu
+```
+
+With `--stream`, the backing file (GGUF or Safetensors) is memory-mapped and each compression stage processes one tensor at a time: load from SSD/RAM → compute on GPU → offload back to RAM. At most one tensor resides on the accelerator at a time. Use `--offload-device cuda` to keep resident tensors on GPU between stages (fits only if the whole model fits in VRAM).
+
 ## Reporting Issues
 
 RIPS is an actively developed project and unexpexted behavior or compatibility issues are extremely likely. Although measures were taken to minimize these issues there is still a possibillity of issues.
@@ -606,7 +620,7 @@ If you encounter an issue, please open a Github issue containing:
 5. Command used
 6. Error output or traceback
 
-Segestions and compatibility feedback are absolutely welcome.
+Seggestions and compatibility feedback are absolutely welcome.
 
 ## Development Notes
 

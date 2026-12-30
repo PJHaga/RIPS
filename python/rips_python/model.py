@@ -3,6 +3,11 @@
 Uses HuggingFace transformers + safetensors for Safetensors, and the gguf
 python bindings (llama.cpp) for GGUF. All tensors are held as PyTorch tensors
 on the best available device (CUDA preferred).
+
+The GGUF reader is the maintained `gguf` package (llama.cpp bindings): its
+`GGUFReader` memory-maps the file (SSD-streaming friendly, never reads the
+whole file into RAM up front) and `gguf.quants.dequantize` handles every GGML
+quantization type (F32, F16, BF16, Q4_0…Q8_K, …).
 """
 
 from __future__ import annotations
@@ -12,19 +17,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from safetensors.torch import load_file as sf_load_file, save_file as sf_save_file
-from safetensors.torch import save_file as _sf_save_file
+from safetensors import safe_open
 from transformers import AutoModelForCausalLM, AutoConfig, AutoTokenizer
 
 try:
-    from gguf import GGUFWriter  # type: ignore
+    from gguf.gguf_reader import GGUFReader
+    from gguf.quants import dequantize
+
     _GGUF_AVAILABLE = True
 except Exception:  # pragma: no cover - gguf optional
-    GGUFWriter = None  # type: ignore
+    GGUFReader = None  # type: ignore
+    dequantize = None  # type: ignore
     _GGUF_AVAILABLE = False
 
-from .error import ModelLoadError, ModelSaveError
+from .error import CUDAError, ModelLoadError, ModelSaveError
 
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -35,23 +44,85 @@ DTYPE_MAP = {
     "int8": torch.int8,
 }
 
+# GGUF value types we treat as strings when extracting metadata.
+_GGUF_VALUE_STRING = 11
 
-@dataclass
+
+@dataclass(eq=False)
 class ModelContainer:
-    """In-memory representation of a model ready for compression."""
+    """In-memory representation of a model ready for compression.
+
+    Tensors may live in three tiers:
+
+    * SSD — the backing model file (memory-mapped when streaming).
+    * RAM — resident ``state_dict`` tensors (CPU).
+    * GPU — tensors moved onto ``DEVICE`` for compute, then offloaded back.
+
+    ``placement`` maps tensor name -> device ("cpu" | "cuda") and drives where
+    ``load_tensor`` returns each tensor. Stages that support offloading
+    (svd, prune, precision, quantize, factor) process one tensor at a time so
+    models larger than GPU VRAM can still be compressed.
+    """
 
     path: Path
     state_dict: dict[str, torch.Tensor]
     config: dict[str, Any]
     format: str  # "safetensors" or "gguf"
     metadata: dict[str, Any] = field(default_factory=dict)
+    placement: dict[str, str] = field(default_factory=dict)  # tensor name -> device
+    streaming: bool = False
+    _sf_handle: Any = field(default=None, repr=False)
 
     @property
     def device(self) -> str:
         return DEVICE
 
+    def tensor_names(self) -> list[str]:
+        """All tensor names known to the container (resident or on disk)."""
+        if self.streaming and self._sf_handle is not None:
+            return list(self._sf_handle.keys())
+        return list(self.state_dict.keys())
+
+    def load_tensor(self, name: str) -> torch.Tensor:
+        """Return the tensor for ``name`` on its placed device.
+
+        Faults the tensor in from the mmap'd backing file when streaming and it
+        is not already resident in RAM.
+        """
+        if name in self.state_dict:
+            tensor = self.state_dict[name]
+        else:
+            if not self.streaming or self._sf_handle is None:
+                raise KeyError(
+                    f"Tensor {name!r} is not resident and streaming is disabled"
+                )
+            # safetensors safe_open tensors are mmap-backed: fault in from SSD.
+            tensor = self._sf_handle.get_tensor(name)
+            self.state_dict[name] = tensor.cpu().contiguous()
+            tensor = self.state_dict[name]
+
+        dev = self.placement.get(name, DEVICE)
+        if str(tensor.device) != dev and dev in ("cpu", "cuda"):
+            tensor = tensor.to(dev)
+        return tensor
+
+    def store_tensor(self, name: str, tensor: torch.Tensor) -> None:
+        """Store ``tensor`` as resident (RAM) and record cpu placement."""
+        self.state_dict[name] = tensor.detach().cpu().contiguous()
+        self.placement[name] = "cpu"
+
+    def offload(self, name: str, device: str) -> None:
+        """Move the resident tensor for ``name`` to ``device`` and record it."""
+        dev = str(device)
+        self.placement[name] = dev
+        if name in self.state_dict:
+            self.state_dict[name] = self.state_dict[name].to(dev)
+
     def to(self, device: str | torch.device) -> "ModelContainer":
-        self.state_dict = {k: v.to(device) for k, v in self.state_dict.items()}
+        dev = str(device)
+        for name in list(self.state_dict.keys()):
+            self.state_dict[name] = self.state_dict[name].to(dev)
+            self.placement[name] = dev
         return self
 
     def cuda(self) -> "ModelContainer":
@@ -71,8 +142,18 @@ def _is_safetensors(path: Path) -> bool:
     return path.suffix.lower() in (".safetensors", ".bin") or path.is_dir()
 
 
-def load_model(path: Path | str, force_cpu: bool = False) -> ModelContainer:
-    """Load a model from GGUF or Safetensors into a ModelContainer."""
+def load_model(
+    path: Path | str,
+    force_cpu: bool = False,
+    streaming: bool = False,
+) -> ModelContainer:
+    """Load a model from GGUF or Safetensors into a ModelContainer.
+
+    With ``streaming=True`` (Safetensors only), tensors are faulted in from the
+    memory-mapped backing file on demand instead of being read up front — the
+    SSD-streaming tier. GGUF files are always memory-mapped by the `gguf`
+    reader itself.
+    """
     p = Path(path)
     if not p.exists():
         raise ModelLoadError(f"Model path does not exist: {p}")
@@ -81,10 +162,10 @@ def load_model(path: Path | str, force_cpu: bool = False) -> ModelContainer:
 
     if _is_gguf(p):
         return _load_gguf(p, device)
-    return _load_safetensors(p, device)
+    return _load_safetensors(p, device, streaming=streaming)
 
 
-def _load_safetensors(path: Path, device: str) -> ModelContainer:
+def _load_safetensors(path: Path, device: str, streaming: bool = False) -> ModelContainer:
     try:
         if path.is_dir():
             # Look for model.safetensors inside the directory
@@ -96,6 +177,21 @@ def _load_safetensors(path: Path, device: str) -> ModelContainer:
                 sf_path = safetensors_files[0]
         else:
             sf_path = path
+
+        if streaming:
+            # Memory-map the file; tensors are faulted in on demand via
+            # ModelContainer.load_tensor (SSD streaming, RAM resident cache).
+            handle = safe_open(str(sf_path), framework="pt")
+            return ModelContainer(
+                path=sf_path,
+                state_dict={},
+                config={},
+                format="safetensors",
+                metadata={"source": str(sf_path), "streaming": True},
+                placement={},
+                streaming=True,
+                _sf_handle=handle,
+            )
 
         state_dict = sf_load_file(str(sf_path), device=device)
 
@@ -116,124 +212,75 @@ def _load_safetensors(path: Path, device: str) -> ModelContainer:
         raise ModelLoadError(f"Failed to load Safetensors model from {path}: {exc}") from exc
 
 
+def _gguf_field_value(field: Any) -> Any:
+    """Extract a scalar/string metadata value from a GGUF ReaderField."""
+    parts = [np.ascontiguousarray(part) for part in field.parts]
+    if not parts:
+        return None
+    val = parts[-1]
+    if val.dtype == np.uint8 and val.size > 1:
+        # String (or opaque bytes) value — decode when valid UTF-8.
+        try:
+            return val.tobytes().decode("utf-8")
+        except UnicodeDecodeError:
+            return val.tolist()
+    if val.size == 1:
+        return val.reshape(())[0].item()
+    return val.tolist()
+
+
 def _load_gguf(path: Path, device: str) -> ModelContainer:
     if not _GGUF_AVAILABLE:
         raise ModelLoadError("GGUF loading requires the `gguf` package (pip install gguf)")
 
     try:
-        import struct
+        # GGUFReader memory-maps the file: tensor data is faulted in from SSD
+        # as it is read, so the whole file never needs to reside in RAM.
+        reader = GGUFReader(str(path))
 
-        # Minimal GGUF read: we parse the header to extract tensor metadata,
-        # then read each tensor into a torch tensor.
-        # This is a simplified reader; for production, use llama.cpp's full reader.
-        with open(path, "rb") as f:
-            magic = f.read(4)
-            if magic != b"GGUF":
-                raise ModelLoadError(f"Not a valid GGUF file: {path}")
+        state_dict: dict[str, torch.Tensor] = {}
+        placement: dict[str, str] = {}
+        for tensor in reader.tensors:
+            # Dequantize whatever GGML type the tensor is stored as (f32, f16,
+            # bf16, Q4_0 … Q8_K, …) into a plain float32 numpy array.
+            data = dequantize(tensor.data, tensor.tensor_type)
+            # GGUF stores dimensions in ggml order (reversed vs. PyTorch),
+            # so reverse them back: GGUF [in, out] -> PyTorch (out, in).
+            dims = [int(d) for d in reversed(tensor.shape)]
+            # np.array(..., copy=True): dequantize returns views of the
+            # mmap'd file (read-only); torch.from_numpy requires writeable.
+            t = torch.from_numpy(np.array(data, copy=True)).reshape(dims)
+            state_dict[tensor.name] = t.to(device=device)
+            placement[tensor.name] = device
 
-            version = struct.unpack("<I", f.read(4))[0]
-            # Skip tensor count + kv count
-            tensor_count = struct.unpack("<Q", f.read(8))[0]
-            kv_count = struct.unpack("<Q", f.read(8))[0]
+        config: dict[str, Any] = {}
+        for key in (
+            "GGUF.version",
+            "general.architecture",
+            "general.name",
+            "general.file_type",
+            "llama.vocab_size",
+            "llama.context_length",
+            "llama.embedding_length",
+            "llama.block_count",
+            "llama.feed_forward_length",
+            "llama.attention.head_count",
+            "llama.attention.head_count_kv",
+            "llama.layer_norm_rms_epsilon",
+        ):
+            if key in reader.fields:
+                try:
+                    config[key] = _gguf_field_value(reader.fields[key])
+                except Exception:
+                    pass
 
-            # Skip key-value pairs
-            for _ in range(kv_count):
-                key_len = struct.unpack("<Q", f.read(8))[0]
-                key_type = struct.unpack("<B", f.read(1))[0]
-                f.read(key_len)  # key
-                # Read value based on type (simplified: skip variable sizes)
-                if key_type == 0:  # uint8
-                    f.read(1)
-                elif key_type == 1:  # int8
-                    f.read(1)
-                elif key_type == 2:  # uint16
-                    f.read(2)
-                elif key_type == 3:  # int16
-                    f.read(2)
-                elif key_type == 4:  # uint32
-                    f.read(4)
-                elif key_type == 5:  # int32
-                    f.read(4)
-                elif key_type == 6:  # uint64
-                    f.read(8)
-                elif key_type == 7:  # int64
-                    f.read(8)
-                elif key_type == 8:  # float32
-                    f.read(4)
-                elif key_type == 9:  # float64
-                    f.read(8)
-                elif key_type == 10:  # bool
-                    f.read(1)
-                elif key_type == 11:  # string
-                    strlen = struct.unpack("<Q", f.read(8))[0]
-                    f.read(strlen)
-                elif key_type == 12:  # array
-                    arr_type = struct.unpack("<B", f.read(1))[0]
-                    arr_len = struct.unpack("<Q", f.read(8))[0]
-                    elem_size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 8, 7: 8, 8: 4, 9: 8}.get(arr_type, 1)
-                    f.read(arr_len * elem_size)
-                elif key_type == 13:  # int32 array
-                    arr_len = struct.unpack("<Q", f.read(8))[0]
-                    f.read(arr_len * 4)
-                elif key_type == 14:  # uint32 array
-                    arr_len = struct.unpack("<Q", f.read(8))[0]
-                    f.read(arr_len * 4)
-                elif key_type == 15:  # float32 array
-                    arr_len = struct.unpack("<Q", f.read(8))[0]
-                    f.read(arr_len * 4)
-                elif key_type == 16:  # bool array
-                    arr_len = struct.unpack("<Q", f.read(8))[0]
-                    f.read(arr_len)
-                elif key_type == 17:  # string array
-                    arr_len = struct.unpack("<Q", f.read(8))[0]
-                    for _ in range(arr_len):
-                        strlen = struct.unpack("<Q", f.read(8))[0]
-                        f.read(strlen)
-                elif key_type == 18:  # uint16 array
-                    arr_len = struct.unpack("<Q", f.read(8))[0]
-                    f.read(arr_len * 2)
-                elif key_type == 19:  # int16 array
-                    arr_len = struct.unpack("<Q", f.read(8))[0]
-                    f.read(arr_len * 2)
-                elif key_type == 20:  # float64 array
-                    arr_len = struct.unpack("<Q", f.read(8))[0]
-                    f.read(arr_len * 8)
-                elif key_type == 21:  # int64 array
-                    arr_len = struct.unpack("<Q", f.read(8))[0]
-                    f.read(arr_len * 8)
-                elif key_type == 22:  # uint64 array
-                    arr_len = struct.unpack("<Q", f.read(8))[0]
-                    f.read(arr_len * 8)
-
-            # Read tensors
-            state_dict = {}
-            for _ in range(tensor_count):
-                name_len = struct.unpack("<Q", f.read(8))[0]
-                tensor_name = f.read(name_len).decode("utf-8")
-                tensor_dim_count = struct.unpack("<I", f.read(4))[0]
-                dims = [struct.unpack("<Q", f.read(8))[0] for _ in range(tensor_dim_count)]
-                tensor_type = struct.unpack("<I", f.read(4))[0]
-                offset = struct.unpack("<Q", f.read(8))[0]
-
-                # Map GGUF type to torch dtype
-                # Simplified: assume f32 for now
-                dtype = torch.float32
-                numel = 1
-                for d in dims:
-                    numel *= d
-
-                f.seek(offset)
-                raw = f.read(numel * 4)
-                tensor = torch.frombuffer(bytearray(raw), dtype=dtype).reshape(dims).clone()
-                state_dict[tensor_name] = tensor.to(device)
-
-        config = {"gguf_version": version, "tensor_count": tensor_count}
         return ModelContainer(
             path=path,
             state_dict=state_dict,
             config=config,
             format="gguf",
             metadata={"source": str(path)},
+            placement=placement,
         )
     except Exception as exc:
         raise ModelLoadError(f"Failed to load GGUF model from {path}: {exc}") from exc
@@ -259,8 +306,21 @@ def save_model(container: ModelContainer, output: Path | str, format: str = "saf
 
 
 def _save_safetensors(container: ModelContainer, output: Path) -> None:
-    tensors = {k: v.cpu().contiguous() for k, v in container.state_dict.items()}
-    _sf_save_file(tensors, str(output), metadata=container.metadata)
+    if container.streaming and container._sf_handle is not None:
+        # Flush every tensor: resident (possibly modified) tensors take
+        # precedence; anything else is faulted in from the mmap'd backing file.
+        tensors: dict[str, torch.Tensor] = {}
+        for name in container.tensor_names():
+            if name in container.state_dict:
+                tensors[name] = container.state_dict[name]
+            else:
+                tensors[name] = container._sf_handle.get_tensor(name)
+        tensors = {k: v.cpu().contiguous() for k, v in tensors.items()}
+    else:
+        tensors = {k: v.cpu().contiguous() for k, v in container.state_dict.items()}
+    # safetensors metadata values must be strings.
+    metadata = {k: str(v) for k, v in container.metadata.items()}
+    sf_save_file(tensors, str(output), metadata=metadata)
 
 
 def _save_gguf(container: ModelContainer, output: Path) -> None:
@@ -268,6 +328,8 @@ def _save_gguf(container: ModelContainer, output: Path) -> None:
         raise ModelSaveError("GGUF saving requires the `gguf` package")
 
     try:
+        from gguf import GGUFWriter
+
         writer = GGUFWriter(str(output), "llama")
         for name, tensor in container.state_dict.items():
             data = tensor.cpu().contiguous().numpy()

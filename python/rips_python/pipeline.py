@@ -63,6 +63,8 @@ def run_pipeline(
     checkpoint_dir: Optional[Path] = None,
     resume_from: Optional[str] = None,
     use_unsloth: bool = True,
+    streaming: bool = False,
+    offload_device: str = "cpu",
 ) -> list[StageResult]:
     """Run the compression pipeline.
 
@@ -85,7 +87,7 @@ def run_pipeline(
         start_index = stages.index(resume_from)
         ckpt = checkpoint_dir / f"{resume_from}.safetensors"
         if ckpt.exists():
-            current = load_model(ckpt, force_cpu=False)
+            current = load_model(ckpt, force_cpu=False, streaming=streaming)
             prev_state = {k: v.clone() for k, v in current.state_dict.items()}
             print(f"[pipeline] Resumed from checkpoint stage: {resume_from}")
 
@@ -106,6 +108,8 @@ def run_pipeline(
                 error_budget=error_budget,
                 checkpoint_path=ckpt_path,
                 use_unsloth=use_unsloth,
+                streaming=streaming,
+                offload_device=offload_device,
             )
         except Exception as exc:
             results.append(StageResult(stage=stage, ok=False, message=str(exc)))
@@ -134,6 +138,73 @@ def run_pipeline(
     return results
 
 
+def _apply_stage_to_tensor(
+    stage: str,
+    tensor: torch.Tensor,
+    name: str,
+    sensitivity: dict[str, float],
+    activations: dict[str, float],
+) -> torch.Tensor:
+    """Apply one compression stage to a single tensor (streaming/offload path)."""
+    sens = sensitivity.get(name, 0.5)
+    if stage == "svd":
+        return svd_decompose({name: tensor})[name]
+    if stage == "prune":
+        return prune_model({name: tensor}, sensitivity={name: sens})[name]
+    if stage == "precision":
+        return allocate_mixed_precision({name: tensor}, sensitivity={name: sens})[name]
+    if stage == "quantize":
+        return quantize_model({name: tensor}, sensitivity={name: sens})[name]
+    if stage == "factor":
+        return edge_factorize(
+            {name: tensor}, activations={name: activations.get(name, 1.0)},
+        )[name]
+    raise StageError(f"Unknown tensorwise stage: {stage}")
+
+
+def _run_full_dict_stage(
+    stage: str,
+    state_dict: dict[str, torch.Tensor],
+    sensitivity: dict[str, float],
+) -> dict[str, torch.Tensor]:
+    """Apply a compression stage to a whole state dict (in-memory path)."""
+    if stage == "svd":
+        return svd_decompose(state_dict)
+    if stage == "prune":
+        return prune_model(state_dict, sensitivity=sensitivity)
+    if stage == "precision":
+        return allocate_mixed_precision(state_dict, sensitivity=sensitivity)
+    if stage == "quantize":
+        return quantize_model(state_dict, sensitivity=sensitivity)
+    if stage == "factor":
+        return edge_factorize(state_dict, activations={})
+    raise StageError(f"Unknown stage: {stage}")
+
+
+def _run_tensorwise_stage(
+    stage: str,
+    current: ModelContainer,
+    sensitivity: dict[str, float],
+    activations: dict[str, float],
+    offload_device: str,
+) -> dict[str, torch.Tensor]:
+    """Apply a compression stage tensor-by-tensor.
+
+    Each tensor is loaded from RAM/SSD (mmap), computed on the best available
+    device, then stored back resident on ``offload_device`` (typically RAM).
+    At most one tensor lives on the accelerator at a time, which lets the
+    pipeline run models larger than GPU VRAM.
+    """
+    compute_device = "cuda" if torch.cuda.is_available() else "cpu"
+    new_state: dict[str, torch.Tensor] = {}
+    for name in current.tensor_names():
+        tensor = current.load_tensor(name).to(compute_device)
+        out = _apply_stage_to_tensor(stage, tensor, name, sensitivity, activations)
+        current.store_tensor(name, out.to(offload_device))
+        new_state[name] = current.state_dict[name]
+    return new_state
+
+
 def _run_single_stage(
     stage: str,
     current: Optional[ModelContainer],
@@ -146,15 +217,22 @@ def _run_single_stage(
     error_budget: float,
     checkpoint_path: Path,
     use_unsloth: bool,
+    streaming: bool = False,
+    offload_device: str = "cpu",
 ) -> StageResult:
     """Run one pipeline stage with analyze → compress → measure → checkpoint."""
 
     # Load input model if this is the first stage
     if current is None:
-        current = load_model(input_path, force_cpu=False)
+        current = load_model(input_path, force_cpu=False, streaming=streaming)
 
     # Stage dispatch
     if stage == "analyze":
+        if streaming:
+            # Analysis needs the whole model; fault in every tensor from the
+            # mmap'd backing file so they are resident in RAM.
+            for name in current.tensor_names():
+                current.load_tensor(name)
         info = analyze_model(current, dataset=dataset)
         sensitivity.update(info.get("sensitivity", {}))
         save_model(current, checkpoint_path, format="safetensors")
@@ -165,44 +243,21 @@ def _run_single_stage(
             checkpoint=checkpoint_path,
         )
 
-    if stage == "svd":
-        new_state = svd_decompose(current.state_dict)
+    if stage in ("svd", "prune", "precision", "quantize", "factor"):
+        if streaming:
+            new_state = _run_tensorwise_stage(
+                stage, current, sensitivity=sensitivity,
+                activations={}, offload_device=offload_device,
+            )
+        else:
+            new_state = _run_full_dict_stage(
+                stage, current.state_dict, sensitivity=sensitivity,
+            )
         return _measure_and_checkpoint(
-            stage="svd", current=current, prev_state=prev_state,
+            stage=stage, current=current, prev_state=prev_state,
             new_state=new_state, checkpoint_path=checkpoint_path,
-            error_budget=error_budget,
-        )
-
-    if stage == "prune":
-        new_state = prune_model(current.state_dict, sensitivity=sensitivity)
-        return _measure_and_checkpoint(
-            stage="prune", current=current, prev_state=prev_state,
-            new_state=new_state, checkpoint_path=checkpoint_path,
-            error_budget=error_budget,
-        )
-
-    if stage == "precision":
-        new_state = allocate_mixed_precision(current.state_dict, sensitivity=sensitivity)
-        return _measure_and_checkpoint(
-            stage="precision", current=current, prev_state=prev_state,
-            new_state=new_state, checkpoint_path=checkpoint_path,
-            error_budget=error_budget,
-        )
-
-    if stage == "quantize":
-        new_state = quantize_model(current.state_dict, sensitivity=sensitivity)
-        return _measure_and_checkpoint(
-            stage="quantize", current=current, prev_state=prev_state,
-            new_state=new_state, checkpoint_path=checkpoint_path,
-            error_budget=error_budget,
-        )
-
-    if stage == "factor":
-        new_state = edge_factorize(current.state_dict, activations={})
-        return _measure_and_checkpoint(
-            stage="factor", current=current, prev_state=prev_state,
-            new_state=new_state, checkpoint_path=checkpoint_path,
-            error_budget=error_budget,
+            error_budget=error_budget, streaming=streaming,
+            offload_device=offload_device,
         )
 
     if stage == "finetune":
@@ -235,26 +290,39 @@ def _measure_and_checkpoint(
     new_state: dict[str, torch.Tensor],
     checkpoint_path: Path,
     error_budget: float,
+    streaming: bool = False,
+    offload_device: str = "cpu",
 ) -> StageResult:
-    """Compute reconstruction error vs previous state, save checkpoint if within budget."""
+    """Compute reconstruction error vs previous state, save checkpoint if within budget.
+
+    A stage that exceeds the error budget is skipped: the in-memory model and
+    the previous checkpoint are left untouched. With `error_budget == 0.0`
+    error checking is disabled and every stage runs.
+    """
     error = _reconstruction_error(prev_state, new_state) if prev_state else 0.0
 
-    # Update current model in place
+    over_budget = prev_state is not None and error_budget > 0 and error > error_budget
+    if over_budget:
+        return StageResult(
+            stage=stage, ok=False,
+            reconstruction_error=error,
+            message=f"Reconstruction error: {error:.6f} (exceeds budget {error_budget})",
+        )
+
+    # Commit: only update the in-memory model and checkpoint when within budget.
     current.state_dict = new_state
-
-    # Save checkpoint
-    save_model(current, checkpoint_path, format="safetensors")
-
-    ok = True
-    message = f"Reconstruction error: {error:.6f}"
-    if prev_state is not None and error > error_budget:
-        ok = False
-        message += f" (exceeds budget {error_budget})"
+    if streaming:
+        # Flush resident + lazily-loaded tensors to disk (RAM/SSD offloading).
+        save_model(current, checkpoint_path, format="safetensors")
+        for name in current.state_dict:
+            current.offload(name, offload_device)
+    else:
+        save_model(current, checkpoint_path, format="safetensors")
 
     return StageResult(
-        stage=stage, ok=ok,
+        stage=stage, ok=True,
         reconstruction_error=error,
-        message=message,
+        message=f"Reconstruction error: {error:.6f}",
         checkpoint=checkpoint_path,
     )
 
@@ -270,8 +338,11 @@ def _reconstruction_error(
     count = 0
     for key in new:
         if key in prev:
-            a = prev[key].float()
-            b = new[key].float()
+            # Normalize both sides to cpu so streaming/offload runs (where new
+            # tensors may live on RAM while prev_state lives on GPU) never mix
+            # devices during this measurement-only comparison.
+            a = prev[key].float().to("cpu")
+            b = new[key].float().to("cpu")
             denom = (a.norm() + 1e-8)
             err = ((a - b).norm() / denom).item()
             total_err += err
