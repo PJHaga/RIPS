@@ -3,7 +3,7 @@
 SPDX-License-Identifier: LicenseRef-MITNC-1.1
 Source-Available License (Not OSI Open Source)
 
-Copyright (c) 2026 Parker Haga (@Parity2)
+Copyright (c) 2026 Parker Haga (@PJHaga)
 
 Subject to the exclusions and conditions below (including Section 2(e)),
 permission is hereby granted, free of charge, to any person or entity
