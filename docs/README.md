@@ -1,6 +1,6 @@
 # RIPS — Rust-based Inference model Preparation System
 
-![Rust](https://img.shields.io/badge/rust-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white) ![Python](https://img.shields.io/badge/python-%233670A0.svg?style=for-the-badge&logo=python&logoColor=ffdd54) [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+![Rust](https://img.shields.io/badge/rust-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white) ![Python](https://img.shields.io/badge/python-%233670A0.svg?style=for-the-badge&logo=python&logoColor=ffdd54) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 RIPS is a hybrid Rust + Python CLI tool that compresses extremely large LLM models using a multi-step, activation, and importance-aware pipeline. The goal is to reduce model size as much as possible while preserving inference behavior, using as many compression techniques as possible.
 
@@ -652,4 +652,4 @@ The `--error-budget` parameter (default 0.05) controls how much reconstruction e
 
 ## License
 
-Distributed under the MITNC License. See `LICENSE.md` for more information.
+Distributed under the MIT License. See `LICENSE.md` for more information.
